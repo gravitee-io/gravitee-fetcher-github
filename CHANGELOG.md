@@ -1,3 +1,10 @@
+## [3.0.4](https://github.com/gravitee-io/gravitee-fetcher-github/compare/3.0.3...3.0.4) (2026-12-18)
+
+
+### Bug Fixes
+
+* harden how the GitHub fetcher builds and sends its requests ([1e31494](https://github.com/gravitee-io/gravitee-fetcher-github/commit/1e314941112b194ee7561d068f46acde7e32e507))
+
 ## [3.0.3](https://github.com/gravitee-io/gravitee-fetcher-github/compare/3.0.2...3.0.3) (2026-11-17)
 
 
