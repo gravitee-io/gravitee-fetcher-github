@@ -22,14 +22,18 @@ import io.gravitee.common.http.HttpStatusCode;
 import io.gravitee.common.utils.UUID;
 import io.gravitee.fetcher.api.*;
 import io.vertx.core.Future;
-import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.*;
 import io.vertx.core.net.ProxyOptions;
 import io.vertx.core.net.ProxyType;
+import io.vertx.core.net.SocketAddress;
 import java.io.ByteArrayInputStream;
+import java.net.InetAddress;
 import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -38,6 +42,7 @@ import java.util.concurrent.TimeUnit;
 import lombok.CustomLog;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.scheduling.support.CronExpression;
 
 /**
@@ -51,6 +56,12 @@ public class GitHubFetcher implements FilesFetcher {
     private static final String VERSION_HEADER = "application/vnd.github.v3+json";
     // GitHub leaves "content" empty with encoding "none" above 1 MB; the raw media type serves files up to 100 MB.
     private static final String RAW_HEADER = "application/vnd.github.v3.raw";
+
+    private static final Set<String> HTTP_SCHEMES = Set.of("http", HTTPS_SCHEME);
+
+    private static final Set<Integer> REDIRECT_STATUSES = Set.of(301, 302, 303, 307, 308);
+
+    private static final int MAX_REDIRECTS = 3;
 
     /**
      * Vert.x holds on to every client it creates until the Vert.x instance itself is closed, so a client per call
@@ -69,6 +80,27 @@ public class GitHubFetcher implements FilesFetcher {
 
     @Autowired
     private ObjectMapper mapper;
+
+    /** Present when the fetcher runs inside the Management API, which owns imports.whitelist. */
+    @Autowired(required = false)
+    private Environment environment;
+
+    /**
+     * Set directly in tests. Production reads imports.whitelist from the environment when this stays null.
+     */
+    private List<String> allowedUrlPrefixes;
+
+    /**
+     * Same switch as the import rules. Private addresses stay reachable until an operator turns it off,
+     * because internal GitHub Enterprise hosts are a supported configuration.
+     */
+    @Value("${imports.allow-from-private:true}")
+    private boolean allowFromPrivate = true;
+
+    /** One resolution per host for this fetch, so a later request cannot see a different answer. */
+    private final Map<String, InetAddress> resolvedHosts = new HashMap<>();
+
+    private final HostResolver hostResolver;
 
     @Value("${httpClient.timeout:10000}")
     private int httpClientTimeout;
@@ -101,7 +133,12 @@ public class GitHubFetcher implements FilesFetcher {
     private String httpClientProxyHttpsPassword;
 
     public GitHubFetcher(GitHubFetcherConfiguration cfg) {
+        this(cfg, GitHubFetcher::firstResolvedAddress);
+    }
+
+    GitHubFetcher(GitHubFetcherConfiguration cfg, HostResolver hostResolver) {
         this.gitHubFetcherConfiguration = cfg;
+        this.hostResolver = hostResolver;
     }
 
     @Override
@@ -112,14 +149,16 @@ public class GitHubFetcher implements FilesFetcher {
     @Override
     public Resource fetch() throws FetcherException {
         checkRequiredFields(true);
-        JsonNode jsonNode = this.request(getFetchUrl());
+        URI fetchUri = buildContentUri();
+        JsonNode jsonNode = this.request(fetchUri);
 
         final Resource resource = new Resource();
         if (jsonNode != null) {
             final Map<String, Object> metadata = mapper.convertValue(jsonNode, Map.class);
             final Object content = metadata.remove("content");
             if ("none".equals(metadata.get("encoding"))) {
-                resource.setContent(new ByteArrayInputStream(this.requestBytes(getFetchUrl(), RAW_HEADER).getBytes()));
+                // The raw download is the same URL through the same client: a second stack would skip the checks above.
+                resource.setContent(new ByteArrayInputStream(this.requestBytes(fetchUri, RAW_HEADER).getBytes()));
             } else if (content != null) {
                 final String contentAsBase64 = String.valueOf(content).replaceAll("\\n", "");
                 byte[] decodedContent = Base64.getDecoder().decode(contentAsBase64);
@@ -141,7 +180,7 @@ public class GitHubFetcher implements FilesFetcher {
         if ((gitHubFetcherConfiguration.getFilepath() == null || gitHubFetcherConfiguration.getFilepath().isEmpty())) {
             gitHubFetcherConfiguration.setFilepath("/");
         }
-        JsonNode jsonNode = this.request(getTreeUrl());
+        JsonNode jsonNode = this.request(buildTreeUri());
         List<String> result = new ArrayList<>();
         if (jsonNode != null) {
             JsonNode truncated = jsonNode.get("truncated");
@@ -194,20 +233,132 @@ public class GitHubFetcher implements FilesFetcher {
         }
     }
 
-    private String getFetchUrl() {
-        return (
-            gitHubFetcherConfiguration.getGithubUrl() +
-            "/repos" +
-            "/" +
-            gitHubFetcherConfiguration.getOwner() +
-            "/" +
-            gitHubFetcherConfiguration.getRepository() +
-            "/contents/" +
-            normalizeFilepath(gitHubFetcherConfiguration.getFilepath()) +
-            (gitHubFetcherConfiguration.getBranchOrTag() != null && !gitHubFetcherConfiguration.getBranchOrTag().isEmpty()
-                    ? ("?ref=" + gitHubFetcherConfiguration.getBranchOrTag())
-                    : "")
+    private URI buildContentUri() throws FetcherException {
+        String ref = gitHubFetcherConfiguration.getBranchOrTag();
+        String query = ref == null || ref.isBlank() ? null : "ref=" + encodeSegments(ref.trim());
+        return buildApiUri(
+            "/repos/" +
+                encodeSegment(gitHubFetcherConfiguration.getOwner().trim()) +
+                "/" +
+                encodeSegment(gitHubFetcherConfiguration.getRepository().trim()) +
+                "/contents/" +
+                encodeSegments(normalizeFilepath(gitHubFetcherConfiguration.getFilepath())),
+            query
         );
+    }
+
+    private URI buildTreeUri() throws FetcherException {
+        String ref = gitHubFetcherConfiguration.getBranchOrTag();
+        String treeRef = ref == null || ref.isBlank() ? "master" : ref.trim();
+        return buildApiUri(
+            "/repos/" +
+                encodeSegment(gitHubFetcherConfiguration.getOwner().trim()) +
+                "/" +
+                encodeSegment(gitHubFetcherConfiguration.getRepository().trim()) +
+                "/git/trees/" +
+                encodeSegments(treeRef),
+            "recursive=1"
+        );
+    }
+
+    /**
+     * Only the path of the request is chosen here: a query or a fragment in the base URL would swallow the path this
+     * fetcher appends, and user info would send credentials of the caller's choosing.
+     */
+    private static URI parseBaseUrl(String githubUrl) throws FetcherException {
+        final URI base;
+        try {
+            base = new URI(githubUrl.trim());
+        } catch (URISyntaxException e) {
+            throw new FetcherException("The GitHub URL is invalid", null);
+        }
+        if (base.getScheme() == null || !HTTP_SCHEMES.contains(base.getScheme().toLowerCase(Locale.ROOT)) || base.getHost() == null) {
+            throw new FetcherException("The GitHub URL must be an http or https URL with a host", null);
+        }
+        if (base.getRawQuery() != null || base.getRawFragment() != null || base.getRawUserInfo() != null) {
+            throw new FetcherException("The GitHub URL must not contain user info, a query or a fragment", null);
+        }
+        return base;
+    }
+
+    private URI buildApiUri(String pathSuffix, String query) throws FetcherException {
+        URI base = parseBaseUrl(gitHubFetcherConfiguration.getGithubUrl());
+        String basePath = base.getRawPath() == null ? "" : base.getRawPath().replaceAll("/+$", "");
+        String url = base.getScheme().toLowerCase(Locale.ROOT) + "://" + base.getRawAuthority() + basePath + pathSuffix;
+        if (query != null) {
+            url += "?" + query;
+        }
+        URI built = URI.create(url);
+        checkAllowed(built);
+        return built;
+    }
+
+    /** A '/' in the value stays a path separator, as in a branch named release/1.0 or a file path. */
+    private static String encodeSegments(String value) throws FetcherException {
+        StringJoiner path = new StringJoiner("/");
+        for (String segment : value.trim().split("/")) {
+            if (!segment.isEmpty()) {
+                path.add(encodeSegment(segment));
+            }
+        }
+        return path.toString();
+    }
+
+    private static String encodeSegment(String segment) throws FetcherException {
+        if (segment.isBlank() || segment.equals(".") || segment.equals("..")) {
+            throw new FetcherException("The repository, branch and file path must not contain empty, '.' or '..' segments", null);
+        }
+        StringBuilder encoded = new StringBuilder();
+        for (byte b : segment.getBytes(StandardCharsets.UTF_8)) {
+            char c = (char) (b & 0xFF);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || "-._~".indexOf(c) >= 0) {
+                encoded.append(c);
+            } else {
+                encoded.append('%').append(String.format("%02X", b & 0xFF));
+            }
+        }
+        return encoded.toString();
+    }
+
+    /**
+     * imports.whitelist, when set, is the only set of destinations accepted. An empty list does not add a host
+     * restriction: the configured URL is the one the Management API already accepted.
+     */
+    private void checkAllowed(URI uri) throws FetcherException {
+        if (allowedUrlPrefixes().isEmpty() || isAllowListed(uri)) {
+            return;
+        }
+        log.warn("GitHub fetch refused a URL outside the allowed hosts");
+        throw new FetcherException("The GitHub URL is not allowed", null);
+    }
+
+    private boolean isAllowListed(URI uri) {
+        List<String> prefixes = allowedUrlPrefixes();
+        if (prefixes.isEmpty()) {
+            return false;
+        }
+        String url = uri.toString();
+        return prefixes
+            .stream()
+            .filter(prefix -> prefix != null && !prefix.isBlank())
+            .anyMatch(prefix -> prefix.endsWith("/") ? url.startsWith(prefix) : url.equals(prefix) || url.startsWith(prefix + "/"));
+    }
+
+    private List<String> allowedUrlPrefixes() {
+        if (allowedUrlPrefixes != null) {
+            return allowedUrlPrefixes;
+        }
+        if (environment == null) {
+            return List.of();
+        }
+        List<String> prefixes = new ArrayList<>();
+        for (int i = 0; ; i++) {
+            String prefix = environment.getProperty("imports.whitelist[" + i + "]");
+            if (prefix == null) {
+                return prefixes;
+            }
+            prefixes.add(prefix);
+        }
     }
 
     /** Accepts both filepath forms (with or without leading slash); never persisted back to the configuration. */
@@ -215,42 +366,8 @@ public class GitHubFetcher implements FilesFetcher {
         return filepath == null ? "" : filepath.trim().replaceAll("^/+", "");
     }
 
-    private String buildNotFoundMessage(String url) {
-        String ref = gitHubFetcherConfiguration.getBranchOrTag() != null && !gitHubFetcherConfiguration.getBranchOrTag().isEmpty()
-            ? gitHubFetcherConfiguration.getBranchOrTag()
-            : "master";
-        return (
-            "Unable to fetch file '" +
-            gitHubFetcherConfiguration.getFilepath() +
-            "' from GitHub repository '" +
-            gitHubFetcherConfiguration.getOwner() +
-            "/" +
-            gitHubFetcherConfiguration.getRepository() +
-            "' (ref: " +
-            ref +
-            "): resource not found. Requested URL: " +
-            url
-        );
-    }
-
-    private String getTreeUrl() {
-        return (
-            gitHubFetcherConfiguration.getGithubUrl() +
-            "/repos" +
-            "/" +
-            gitHubFetcherConfiguration.getOwner() +
-            "/" +
-            gitHubFetcherConfiguration.getRepository() +
-            "/git/trees/" +
-            (gitHubFetcherConfiguration.getBranchOrTag() != null && !gitHubFetcherConfiguration.getBranchOrTag().isEmpty()
-                    ? (gitHubFetcherConfiguration.getBranchOrTag())
-                    : "master") +
-            "?recursive=1"
-        );
-    }
-
-    private JsonNode request(String url) throws FetcherException {
-        Buffer buffer = requestBytes(url, VERSION_HEADER);
+    private JsonNode request(URI uri) throws FetcherException {
+        Buffer buffer = requestBytes(uri, VERSION_HEADER);
         if (buffer == null || buffer.length() == 0) {
             log.warn("Something goes wrong, GitHub responds with a status 200 but the content is empty.");
             return null;
@@ -259,30 +376,26 @@ public class GitHubFetcher implements FilesFetcher {
         try {
             return new ObjectMapper().readTree(buffer.getBytes());
         } catch (Exception ex) {
-            log.error(ex.getMessage(), ex);
-            throw new FetcherException("Unable to fetch GitHub content (" + ex.getMessage() + ")", ex);
+            log.error("Unable to fetch GitHub content from {}", uri, ex);
+            throw new FetcherException("Unable to fetch GitHub content", ex);
         }
     }
 
-    private Buffer requestBytes(String url, String accept) throws FetcherException {
+    private Buffer requestBytes(URI uri, String accept) throws FetcherException {
         try {
-            return fetchContent(url, accept).join();
+            return fetchContent(uri, accept).join();
         } catch (Exception ex) {
             Throwable cause = ex instanceof CompletionException && ex.getCause() != null ? ex.getCause() : ex;
-            if (cause instanceof ResourceNotFoundException resourceNotFoundException) {
-                throw resourceNotFoundException;
+            if (cause instanceof ResourceNotFoundException notFound) {
+                throw notFound;
             }
-
-            log.error(cause.getMessage(), cause);
-            throw new FetcherException("Unable to fetch GitHub content (" + cause.getMessage() + ")", cause);
+            log.error("Unable to fetch GitHub content from {}", uri, cause);
+            throw new FetcherException("Unable to fetch GitHub content", cause);
         }
     }
 
-    private CompletableFuture<Buffer> fetchContent(String url, String accept) throws Exception {
-        Promise<Buffer> promise = Promise.promise();
-
-        URI requestUri = URI.create(url);
-        boolean ssl = HTTPS_SCHEME.equalsIgnoreCase(requestUri.getScheme());
+    private CompletableFuture<Buffer> fetchContent(URI requestUri, String accept) throws Exception {
+        boolean ssl = HTTPS_SCHEME.equals(requestUri.getScheme());
 
         Proxy proxy = null;
         if (gitHubFetcherConfiguration.isUseSystemProxy()) {
@@ -308,61 +421,171 @@ public class GitHubFetcher implements FilesFetcher {
             GitHubFetcher::buildHttpClient
         );
 
-        final int port = requestUri.getPort() != -1 ? requestUri.getPort() : (ssl ? 443 : 80);
-
-        try {
-            final RequestOptions reqOptions = new RequestOptions()
-                .setMethod(HttpMethod.GET)
-                .setPort(port)
-                .setHost(requestUri.getHost())
-                .setURI(requestUri.toString())
-                .putHeader(io.gravitee.common.http.HttpHeaders.USER_AGENT, gitHubFetcherConfiguration.getOwner())
-                .putHeader("X-Gravitee-Request-Id", UUID.toString(UUID.random()))
-                .putHeader("Accept", accept)
-                .setTimeout(httpClientTimeout)
-                // Follow redirect since Gitlab may return a 3xx status code
-                .setFollowRedirects(true);
-
-            if (
-                gitHubFetcherConfiguration.getUsername() != null &&
-                !gitHubFetcherConfiguration.getUsername().trim().isEmpty() &&
-                gitHubFetcherConfiguration.getPersonalAccessToken() != null &&
-                !gitHubFetcherConfiguration.getPersonalAccessToken().trim().isEmpty()
-            ) {
-                String auth = gitHubFetcherConfiguration.getUsername() + ":" + gitHubFetcherConfiguration.getPersonalAccessToken();
-                reqOptions.putHeader("Authorization", "Basic " + Base64.getEncoder().encodeToString(auth.getBytes()));
-            }
-
-            httpClient
-                .request(reqOptions)
-                .compose(HttpClientRequest::send)
-                .compose(response -> handleResponse(url, response))
-                .onSuccess(promise::complete)
-                .onFailure(promise::fail);
-        } catch (Exception ex) {
-            promise.fail(ex);
-        }
-
-        return promise.future().toCompletionStage().toCompletableFuture();
+        return get(httpClient, requestUri, origin(requestUri), accept, 0).toCompletionStage().toCompletableFuture();
     }
 
-    private Future<Buffer> handleResponse(String url, HttpClientResponse response) {
+    /**
+     * Redirects are followed here rather than by the client, which would carry the Authorization header to any host,
+     * port or scheme. Only the origin of the configured URL is trusted: it is the one the Management API checked.
+     */
+    private Future<Buffer> get(HttpClient httpClient, URI uri, Origin origin, String accept, int redirects) {
+        final InetAddress pinned;
+        try {
+            // With a proxy, name resolution belongs to that proxy, so the checked address cannot be pinned.
+            pinned = gitHubFetcherConfiguration.isUseSystemProxy() ? null : resolveChecked(uri);
+        } catch (FetcherException ex) {
+            return Future.failedFuture(ex);
+        }
+        final RequestOptions reqOptions = requestOptions(uri, accept, pinned);
+        return httpClient
+            .request(reqOptions)
+            .compose(HttpClientRequest::send)
+            .compose(response -> {
+                if (!REDIRECT_STATUSES.contains(response.statusCode())) {
+                    return handleResponse(uri, response);
+                }
+                response.request().reset();
+                return redirectTarget(uri, response, origin, redirects).compose(target ->
+                    get(httpClient, target, origin, accept, redirects + 1)
+                );
+            });
+    }
+
+    private RequestOptions requestOptions(URI uri, String accept, InetAddress pinned) {
+        final RequestOptions reqOptions = new RequestOptions()
+            .setMethod(HttpMethod.GET)
+            .setPort(origin(uri).port())
+            .setHost(uri.getHost())
+            .setURI(uri.getRawPath() + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery()))
+            .putHeader(io.gravitee.common.http.HttpHeaders.USER_AGENT, gitHubFetcherConfiguration.getOwner())
+            .putHeader("X-Gravitee-Request-Id", UUID.toString(UUID.random()))
+            .putHeader("Accept", accept)
+            .setTimeout(httpClientTimeout)
+            .setFollowRedirects(false);
+
+        if (pinned != null) {
+            // Connect to the address that was checked. The host stays the name, for the Host header and for SNI.
+            reqOptions.setServer(SocketAddress.inetSocketAddress(origin(uri).port(), pinned.getHostAddress()));
+        }
+
+        if (
+            gitHubFetcherConfiguration.getUsername() != null &&
+            !gitHubFetcherConfiguration.getUsername().trim().isEmpty() &&
+            gitHubFetcherConfiguration.getPersonalAccessToken() != null &&
+            !gitHubFetcherConfiguration.getPersonalAccessToken().trim().isEmpty()
+        ) {
+            String auth = gitHubFetcherConfiguration.getUsername() + ":" + gitHubFetcherConfiguration.getPersonalAccessToken();
+            reqOptions.putHeader("Authorization", "Basic " + Base64.getEncoder().encodeToString(auth.getBytes(StandardCharsets.UTF_8)));
+        }
+        return reqOptions;
+    }
+
+    private Future<URI> redirectTarget(URI uri, HttpClientResponse response, Origin configuredOrigin, int redirects) {
+        String location = response.getHeader(HttpHeaders.LOCATION);
+        if (location == null) {
+            log.warn("GitHub fetch of {} answered {} without a Location header", uri, response.statusCode());
+            return Future.failedFuture(new FetcherException("GitHub answered with a redirect that cannot be followed", null));
+        }
+        if (redirects >= MAX_REDIRECTS) {
+            log.warn("GitHub fetch of {} stopped after {} redirects", uri, redirects);
+            return Future.failedFuture(new FetcherException("GitHub answered with too many redirects", null));
+        }
+        final URI target;
+        try {
+            target = uri.resolve(new URI(location));
+        } catch (URISyntaxException | IllegalArgumentException e) {
+            log.warn("GitHub fetch of {} redirected to an invalid location {}", uri, location);
+            return Future.failedFuture(new FetcherException("GitHub answered with a redirect that cannot be followed", null));
+        }
+        try {
+            if (target.getRawUserInfo() != null || !configuredOrigin.equals(origin(target))) {
+                log.warn("GitHub fetch of {} refused a redirect to another origin: {}", uri, target);
+                return Future.failedFuture(
+                    new FetcherException("GitHub answered with a redirect to another origin, which is not followed", null)
+                );
+            }
+            checkAllowed(target);
+        } catch (FetcherException e) {
+            return Future.failedFuture(e);
+        }
+        return Future.succeededFuture(target);
+    }
+
+    private InetAddress resolveChecked(URI uri) throws FetcherException {
+        String host = uri.getHost();
+        String key = host == null ? "" : host.toLowerCase(Locale.ROOT);
+        InetAddress cached = resolvedHosts.get(key);
+        if (cached != null) {
+            refusePrivateUnlessAllowListed(uri, cached);
+            return cached;
+        }
+        final InetAddress address;
+        try {
+            address = hostResolver.resolve(host);
+        } catch (UnknownHostException e) {
+            log.warn("GitHub fetch could not resolve host {}", host);
+            throw new FetcherException("Unable to fetch GitHub content", e);
+        }
+        if (address == null) {
+            log.warn("GitHub fetch could not resolve host {}", host);
+            throw new FetcherException("Unable to fetch GitHub content", null);
+        }
+        refusePrivateUnlessAllowListed(uri, address);
+        resolvedHosts.put(key, address);
+        return address;
+    }
+
+    // A listed destination is fetched even when private addresses are refused, matching the import rules.
+    private void refusePrivateUnlessAllowListed(URI uri, InetAddress address) throws FetcherException {
+        if (!allowFromPrivate && isPrivate(address) && !isAllowListed(uri)) {
+            log.warn("GitHub fetch refused a private address for host {}", uri.getHost());
+            throw new FetcherException("The GitHub URL is not allowed", null);
+        }
+    }
+
+    private static InetAddress firstResolvedAddress(String host) throws UnknownHostException {
+        InetAddress[] addresses = InetAddress.getAllByName(host);
+        if (addresses.length == 0) {
+            throw new UnknownHostException(host);
+        }
+        return addresses[0];
+    }
+
+    private static boolean isPrivate(InetAddress address) {
+        if (
+            address.isAnyLocalAddress() ||
+            address.isLoopbackAddress() ||
+            address.isLinkLocalAddress() ||
+            address.isSiteLocalAddress() ||
+            address.isMulticastAddress()
+        ) {
+            return true;
+        }
+        String ip = address.getHostAddress().toLowerCase(Locale.ROOT);
+        return ip.startsWith("fc") || ip.startsWith("fd");
+    }
+
+    private static Origin origin(URI uri) {
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        int port = uri.getPort() != -1 ? uri.getPort() : (HTTPS_SCHEME.equals(scheme) ? 443 : 80);
+        return new Origin(scheme, uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT), port);
+    }
+
+    private record Origin(String scheme, String host, int port) {}
+
+    private Future<Buffer> handleResponse(URI uri, HttpClientResponse response) {
         if (response.statusCode() == HttpStatusCode.OK_200) {
             return response.body();
         }
         // The body is not read: reset the request so a slowly streamed error page does not keep the connection,
         // which the shared pool needs back.
         response.request().reset();
+        // The status line names the service that answered: it stays in the server log.
+        log.warn("GitHub fetch of {} failed with status {} {}", uri, response.statusCode(), response.statusMessage());
         if (response.statusCode() == HttpStatusCode.NOT_FOUND_404) {
-            return Future.failedFuture(new ResourceNotFoundException(buildNotFoundMessage(url), null));
-        } else {
-            return Future.failedFuture(
-                new FetcherException(
-                    "Unable to fetch '" + url + "'. Status code: " + response.statusCode() + ". Message: " + response.statusMessage(),
-                    null
-                )
-            );
+            return Future.failedFuture(new ResourceNotFoundException("Unable to fetch GitHub content", null));
         }
+        return Future.failedFuture(new FetcherException("GitHub answered with an unexpected status", null));
     }
 
     private static HttpClient buildHttpClient(ClientKey key) {
@@ -400,6 +623,11 @@ public class GitHubFetcher implements FilesFetcher {
     }
 
     private record ClientKey(Vertx vertx, boolean ssl, int timeout, Proxy proxy) {}
+
+    @FunctionalInterface
+    interface HostResolver {
+        InetAddress resolve(String host) throws UnknownHostException;
+    }
 
     public void setVertx(Vertx vertx) {
         this.vertx = vertx;

@@ -150,7 +150,10 @@ class GitHubFetcher_TreeTest {
         GitHubFetcher fetcher = new GitHubFetcher(config);
         fetcher.setVertx(Vertx.vertx());
 
-        assertThatThrownBy(fetcher::files).isInstanceOf(FetcherException.class).hasMessageContaining("Unable to fetch GitHub content (");
+        assertThatThrownBy(fetcher::files)
+            .isInstanceOf(FetcherException.class)
+            .hasMessageContaining("Unable to fetch GitHub content")
+            .satisfies(error -> assertThat(error.getMessage()).doesNotContain("401").doesNotContain("Unauthorized"));
     }
 
     private final String treeResponse = """
