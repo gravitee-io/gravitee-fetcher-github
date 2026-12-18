@@ -17,6 +17,7 @@ package io.gravitee.fetcher.github;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.github.tomakehurst.wiremock.http.Fault;
@@ -54,15 +55,15 @@ class GitHubFetcherTest {
     }
 
     @Test
-    void should_throw_resource_not_found_without_wrapping_when_response_is_404() {
+    void should_return_the_generic_error_when_response_is_404() {
         wiremock.stubFor(get(urlEqualTo("/repos/owner/myrepo/contents/path/to/file?ref=sha1")).willReturn(aResponse().withStatus(404)));
 
         GitHubFetcher fetcher = fetcher(10_000);
 
         assertThatThrownBy(fetcher::fetch)
             .isInstanceOf(ResourceNotFoundException.class)
-            .hasMessageContaining("Unable to fetch")
-            .hasNoCause();
+            .hasMessage("Unable to fetch GitHub content")
+            .satisfies(error -> assertThat(error.getMessage()).doesNotContain("404"));
     }
 
     @Test

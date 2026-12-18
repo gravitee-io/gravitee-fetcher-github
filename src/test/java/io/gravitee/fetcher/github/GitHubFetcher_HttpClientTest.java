@@ -19,29 +19,46 @@ import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import io.gravitee.fetcher.api.FetcherException;
+import io.gravitee.fetcher.api.ResourceNotFoundException;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpClient;
+import io.vertx.core.http.HttpServer;
+import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.net.NetServer;
+import io.vertx.core.net.SelfSignedCertificate;
 import java.lang.reflect.Field;
+import java.net.InetAddress;
+import java.net.URI;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class GitHubFetcher_HttpClientTest {
 
     @RegisterExtension
     static WireMockExtension wiremock = WireMockExtension.newInstance().options(wireMockConfig().dynamicPort()).build();
+
+    @RegisterExtension
+    static WireMockExtension otherOrigin = WireMockExtension.newInstance().options(wireMockConfig().dynamicPort()).build();
+
+    private static final String FILE_PATH = "/repos/owner/myrepo/contents/path/to/file?ref=sha1";
+    private static final String MOVED_PATH = "/repos/owner/myrepo/contents/moved?ref=sha1";
 
     private Vertx vertx;
 
@@ -159,6 +176,206 @@ class GitHubFetcher_HttpClientTest {
         assertThat(fetcher("/path/to/file", 3_000).fetch().getContent()).isNotNull();
     }
 
+    @Test
+    void should_follow_a_same_origin_redirect_with_its_credentials() throws Exception {
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(redirectTo(wiremock.baseUrl() + MOVED_PATH)));
+        wiremock.stubFor(get(urlEqualTo(MOVED_PATH)).willReturn(aResponse().withStatus(200).withBody("{\"content\": \"bW92ZWQ=\"}")));
+        GitHubFetcher fetcher = fetcherWithCredentials();
+
+        assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("moved");
+        wiremock.verify(getRequestedFor(urlEqualTo(MOVED_PATH)).withHeader("Authorization", matching("Basic .+")));
+    }
+
+    @Test
+    void should_not_follow_a_redirect_to_another_host() {
+        URI base = URI.create(wiremock.baseUrl());
+        String otherHost = "127.0.0.1".equals(base.getHost()) ? "localhost" : "127.0.0.1";
+        wiremock.stubFor(get(urlEqualTo("/other-host")).willReturn(aResponse().withStatus(200).withBody("followed")));
+        wiremock.stubFor(
+            get(urlEqualTo(FILE_PATH)).willReturn(redirectTo(base.getScheme() + "://" + otherHost + ":" + base.getPort() + "/other-host"))
+        );
+
+        assertThatThrownBy(fetcher("/path/to/file", 10_000)::fetch)
+            .isInstanceOf(FetcherException.class)
+            .hasMessage("Unable to fetch GitHub content");
+        wiremock.verify(1, getRequestedFor(urlEqualTo(FILE_PATH)));
+        wiremock.verify(0, getRequestedFor(urlEqualTo("/other-host")));
+    }
+
+    @Test
+    void should_refuse_a_github_url_outside_the_allowed_hosts() {
+        GitHubFetcher fetcher = fetcher("/path/to/file", 10_000);
+        ReflectionTestUtils.setField(fetcher, "allowedUrlPrefixes", List.of("https://api.github.com"));
+
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class).hasMessage("The GitHub URL is not allowed");
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_read_the_allow_list_from_the_environment() {
+        GitHubFetcher fetcher = fetcher("/path/to/file", 10_000);
+        MockEnvironment environment = new MockEnvironment();
+        environment.setProperty("imports.whitelist[0]", "https://api.github.com");
+        ReflectionTestUtils.setField(fetcher, "environment", environment);
+
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class).hasMessage("The GitHub URL is not allowed");
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_refuse_a_private_address_when_private_addresses_are_refused() {
+        GitHubFetcher fetcher = fetcher("/path/to/file", 10_000);
+        ReflectionTestUtils.setField(fetcher, "allowFromPrivate", false);
+
+        assertThatThrownBy(fetcher::fetch)
+            .isInstanceOf(FetcherException.class)
+            .hasMessage("Unable to fetch GitHub content")
+            .cause()
+            .hasMessage("The GitHub URL is not allowed");
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_fetch_an_allow_listed_private_address_when_private_addresses_are_refused() throws Exception {
+        GitHubFetcher fetcher = fetcher("/path/to/file", 10_000);
+        ReflectionTestUtils.setField(fetcher, "allowFromPrivate", false);
+        ReflectionTestUtils.setField(fetcher, "allowedUrlPrefixes", List.of(wiremock.baseUrl()));
+
+        assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("ok");
+    }
+
+    @Test
+    void should_not_forward_credentials_on_redirect() {
+        otherOrigin.stubFor(get(anyUrl()).willReturn(aResponse().withStatus(200).withBody("other-origin")));
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(redirectTo(otherOrigin.baseUrl() + "/other-origin")));
+
+        assertThatThrownBy(fetcherWithCredentials()::fetch).isInstanceOf(FetcherException.class);
+        otherOrigin.verify(0, anyRequestedFor(anyUrl()).withHeader("Authorization", matching(".*")));
+        otherOrigin.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void should_not_follow_a_redirect_from_https_to_http() throws Exception {
+        wiremock.stubFor(get(anyUrl()).willReturn(aResponse().withStatus(200).withBody("clear text")));
+        SelfSignedCertificate certificate = SelfSignedCertificate.create("localhost");
+        HttpServer httpsServer = vertx
+            .createHttpServer(new HttpServerOptions().setSsl(true).setKeyCertOptions(certificate.keyCertOptions()))
+            .requestHandler(request -> request.response().setStatusCode(302).putHeader("Location", wiremock.baseUrl() + MOVED_PATH).end())
+            .listen(0)
+            .toCompletionStage()
+            .toCompletableFuture()
+            .get(10, TimeUnit.SECONDS);
+        GitHubFetcher fetcher = fetcherWithCredentials(host -> InetAddress.getByName("127.0.0.1"));
+        ((GitHubFetcherConfiguration) fetcher.getConfiguration()).setGithubUrl("https://localhost:" + httpsServer.actualPort());
+
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class).hasMessage("Unable to fetch GitHub content");
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_reject_query_in_base_url() {
+        GitHubFetcher fetcher = fetcher("/path/to/file", 10_000);
+        ((GitHubFetcherConfiguration) fetcher.getConfiguration()).setGithubUrl(wiremock.baseUrl() + "?x=");
+
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class);
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_reject_fragment_in_base_url() {
+        GitHubFetcher fetcher = fetcher("/path/to/file", 10_000);
+        ((GitHubFetcherConfiguration) fetcher.getConfiguration()).setGithubUrl(wiremock.baseUrl() + "#fragment");
+
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class);
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_connect_to_the_address_that_was_checked() throws Exception {
+        AtomicInteger lookups = new AtomicInteger();
+        GitHubFetcher fetcher = fetcher("/path/to/file", 10_000, host -> {
+            if (lookups.incrementAndGet() > 1) {
+                throw new java.net.UnknownHostException(host);
+            }
+            return InetAddress.getByName("127.0.0.1");
+        });
+        ((GitHubFetcherConfiguration) fetcher.getConfiguration()).setGithubUrl("http://pinned.invalid:" + wiremock.getPort());
+
+        assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("ok");
+        assertThat(lookups).hasValue(1);
+        wiremock.verify(getRequestedFor(urlEqualTo(FILE_PATH)));
+    }
+
+    @Test
+    void should_not_expose_remote_status_line_in_error() {
+        wiremock.stubFor(get(urlEqualTo(FILE_PATH)).willReturn(aResponse().withStatus(418).withStatusMessage("service ready")));
+
+        Throwable thrown = catchThrowable(fetcher("/path/to/file", 10_000)::fetch);
+
+        assertThat(thrown).isInstanceOf(FetcherException.class).isNotInstanceOf(ResourceNotFoundException.class);
+        assertThat(thrown.getMessage()).doesNotContain("service ready").doesNotContain("418");
+        if (thrown.getCause() != null) {
+            assertThat(thrown.getCause().getMessage()).doesNotContain("service ready").doesNotContain("418");
+        }
+    }
+
+    @Test
+    void should_apply_the_same_checks_to_the_large_file_fetch() throws Exception {
+        AtomicInteger lookups = new AtomicInteger();
+        wiremock.stubFor(
+            get(urlEqualTo(FILE_PATH))
+                .withHeader("Accept", equalTo("application/vnd.github.v3+json"))
+                .willReturn(aResponse().withStatus(200).withBody("{\"content\": \"\", \"encoding\": \"none\"}"))
+        );
+        wiremock.stubFor(
+            get(urlEqualTo(FILE_PATH))
+                .withHeader("Accept", equalTo("application/vnd.github.v3.raw"))
+                .willReturn(aResponse().withStatus(200).withBody("raw-bytes"))
+        );
+        GitHubFetcher fetcher = fetcher("/path/to/file", 10_000, host -> {
+            if (lookups.incrementAndGet() > 1) {
+                throw new java.net.UnknownHostException(host);
+            }
+            return InetAddress.getByName("127.0.0.1");
+        });
+        ((GitHubFetcherConfiguration) fetcher.getConfiguration()).setGithubUrl("http://pinned.invalid:" + wiremock.getPort());
+
+        assertThat(new String(fetcher.fetch().getContent().readAllBytes())).isEqualTo("raw-bytes");
+        assertThat(lookups).hasValue(1);
+
+        wiremock.stubFor(
+            get(urlEqualTo(FILE_PATH))
+                .withHeader("Accept", equalTo("application/vnd.github.v3.raw"))
+                .willReturn(redirectTo(otherOrigin.baseUrl() + "/other-origin"))
+        );
+        otherOrigin.stubFor(get(anyUrl()).willReturn(aResponse().withStatus(200).withBody("elsewhere")));
+        GitHubFetcher redirected = fetcher("/path/to/file", 10_000);
+
+        assertThatThrownBy(redirected::fetch).isInstanceOf(FetcherException.class);
+        otherOrigin.verify(0, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void should_refuse_dot_segments_in_the_repository_fields() {
+        String[][] cases = {
+            { "..", "myrepo", "sha1", "/path/to/file" },
+            { "owner", ".", "sha1", "/path/to/file" },
+            { "owner", "myrepo", "../sha1", "/path/to/file" },
+            { "owner", "myrepo", "sha1", "/docs/../../secret" },
+        };
+        for (String[] fields : cases) {
+            GitHubFetcher fetcher = fetcher(fields[3], 10_000);
+            GitHubFetcherConfiguration config = (GitHubFetcherConfiguration) fetcher.getConfiguration();
+            config.setOwner(fields[0]);
+            config.setRepository(fields[1]);
+            config.setBranchOrTag(fields[2]);
+
+            assertThatThrownBy(fetcher::fetch).as(String.join(",", fields)).isInstanceOf(FetcherException.class);
+        }
+        wiremock.verify(0, anyRequestedFor(anyUrl()));
+    }
+
     /**
      * Vert.x keeps every client it creates in the private {@code children} map of its owner's close future, and
      * only releases them when that owner closes. Counting them is the only way to observe from a test that a
@@ -172,14 +389,38 @@ class GitHubFetcher_HttpClientTest {
         return children == null ? 0 : children.keySet().stream().filter(HttpClient.class::isInstance).count();
     }
 
+    private static ResponseDefinitionBuilder redirectTo(String location) {
+        return aResponse().withStatus(302).withHeader("Location", location);
+    }
+
+    private GitHubFetcher fetcherWithCredentials() {
+        GitHubFetcher fetcher = fetcher("/path/to/file", 10_000);
+        return withCredentials(fetcher);
+    }
+
+    private GitHubFetcher fetcherWithCredentials(GitHubFetcher.HostResolver hostResolver) {
+        return withCredentials(fetcher("/path/to/file", 10_000, hostResolver));
+    }
+
+    private GitHubFetcher withCredentials(GitHubFetcher fetcher) {
+        GitHubFetcherConfiguration config = (GitHubFetcherConfiguration) fetcher.getConfiguration();
+        config.setUsername("user");
+        config.setPersonalAccessToken("token");
+        return fetcher;
+    }
+
     private GitHubFetcher fetcher(String filepath, int timeoutMs) {
+        return fetcher(filepath, timeoutMs, null);
+    }
+
+    private GitHubFetcher fetcher(String filepath, int timeoutMs, GitHubFetcher.HostResolver hostResolver) {
         GitHubFetcherConfiguration config = new GitHubFetcherConfiguration();
         config.setOwner("owner");
         config.setRepository("myrepo");
         config.setFilepath(filepath);
         config.setGithubUrl(wiremock.baseUrl());
         config.setBranchOrTag("sha1");
-        GitHubFetcher fetcher = new GitHubFetcher(config);
+        GitHubFetcher fetcher = hostResolver == null ? new GitHubFetcher(config) : new GitHubFetcher(config, hostResolver);
         ReflectionTestUtils.setField(fetcher, "httpClientTimeout", timeoutMs);
         ReflectionTestUtils.setField(fetcher, "mapper", new ObjectMapper());
         fetcher.setVertx(vertx);

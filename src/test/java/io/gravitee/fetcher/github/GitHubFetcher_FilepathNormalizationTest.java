@@ -62,16 +62,13 @@ class GitHubFetcher_FilepathNormalizationTest {
     }
 
     @Test
-    void should_include_filepath_repository_and_ref_in_not_found_message() {
+    void should_request_the_normalized_filepath_when_the_file_is_missing() {
         wiremock.stubFor(get(urlEqualTo("/repos/owner/myrepo/contents/path/to/unknown?ref=sha1")).willReturn(aResponse().withStatus(404)));
 
         GitHubFetcher fetcher = fetcher("/path/to/unknown");
 
-        assertThatThrownBy(fetcher::fetch)
-            .isInstanceOf(ResourceNotFoundException.class)
-            .hasMessageContaining("Unable to fetch file '/path/to/unknown'")
-            .hasMessageContaining("owner/myrepo")
-            .hasMessageContaining("ref: sha1");
+        assertThatThrownBy(fetcher::fetch).isInstanceOf(ResourceNotFoundException.class).hasMessage("Unable to fetch GitHub content");
+        wiremock.verify(getRequestedFor(urlEqualTo("/repos/owner/myrepo/contents/path/to/unknown?ref=sha1")));
     }
 
     private void stubContent() {
