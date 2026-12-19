@@ -189,7 +189,10 @@ class GitHubFetcher_FetchTest {
         ReflectionTestUtils.setField(fetcher, "gitHubFetcherConfiguration", config());
         ReflectionTestUtils.setField(fetcher, "httpClientTimeout", 10_000);
 
-        assertThatThrownBy(fetcher::fetch).isInstanceOf(FetcherException.class).hasMessageContaining("Status code: 500");
+        assertThatThrownBy(fetcher::fetch)
+            .isInstanceOf(FetcherException.class)
+            .hasMessageContaining("Unable to fetch GitHub content")
+            .satisfies(error -> assertThat(error.getMessage()).doesNotContain("500"));
     }
 
     @Test
@@ -207,7 +210,10 @@ class GitHubFetcher_FetchTest {
         ReflectionTestUtils.setField(fetcher, "gitHubFetcherConfiguration", config());
         ReflectionTestUtils.setField(fetcher, "httpClientTimeout", 10_000);
 
-        assertThatThrownBy(fetcher::fetch).isInstanceOf(ResourceNotFoundException.class);
+        assertThatThrownBy(fetcher::fetch)
+            .isInstanceOf(ResourceNotFoundException.class)
+            .hasMessage("Unable to fetch GitHub content")
+            .satisfies(error -> assertThat(error.getMessage()).doesNotContain("404"));
     }
 
     @Test
@@ -243,8 +249,8 @@ class GitHubFetcher_FetchTest {
 
         assertThatThrownBy(fetcher::fetch)
             .isInstanceOf(FetcherException.class)
-            .hasMessageContaining("Status code: 401")
-            .hasMessageContaining("Message: Unauthorized");
+            .hasMessageContaining("Unable to fetch GitHub content")
+            .satisfies(error -> assertThat(error.getMessage()).doesNotContain("401").doesNotContain("Unauthorized"));
     }
 
     private GitHubFetcherConfiguration config() {
