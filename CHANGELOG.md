@@ -1,3 +1,10 @@
+## [2.2.4](https://github.com/gravitee-io/gravitee-fetcher-github/compare/2.2.3...2.2.4) (2026-12-21)
+
+
+### Bug Fixes
+
+* harden how the GitHub fetcher builds and sends its requests ([7d4db2b](https://github.com/gravitee-io/gravitee-fetcher-github/commit/7d4db2beaab1b613f9ee5e0fd54e22d9a2fb4c66))
+
 ## [2.2.3](https://github.com/gravitee-io/gravitee-fetcher-github/compare/2.2.2...2.2.3) (2026-11-17)
 
 
