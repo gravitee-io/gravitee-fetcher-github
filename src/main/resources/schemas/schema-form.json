@@ -24,13 +24,13 @@
         },
         "branchOrTag": {
             "title": "Ref",
-            "description": "Branch name, tag or sha1 (e.g. master). Default to master.",
+            "description": "Branch name, tag or sha1 (e.g. master). Default to master. Percent-encoded characters are decoded: write a literal %XX in a name as %25XX (e.g. %2520 for %20).",
             "type": "string",
             "default": "master"
         },
         "filepath": {
             "title": "Filepath",
-            "description": "The path to the file to fetch (e.g. docs/main/README.md). Required if importing a single file.",
+            "description": "The path to the file to fetch (e.g. docs/main/README.md). Required if importing a single file. Percent-encoded characters are decoded: write a literal %XX in a name as %25XX (e.g. %2520 for %20).",
             "type": "string"
         },
         "username": {

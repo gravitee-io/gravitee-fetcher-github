@@ -43,15 +43,7 @@ class GitHubFetcher_TreeTest {
                 aResponse().withStatus(200).withBody("{\"truncated\": \"false\"}")
             )
         );
-        GitHubFetcherConfiguration config = new GitHubFetcherConfiguration();
-        config.setOwner("owner");
-        config.setRepository("myrepo");
-        config.setFilepath("/path/to/file");
-        config.setGithubUrl("http://localhost:" + wiremock.getPort());
-        config.setBranchOrTag("sha1");
-        GitHubFetcher fetcher = new GitHubFetcher(config);
-        ReflectionTestUtils.setField(fetcher, "httpClientTimeout", 10_000);
-        fetcher.setVertx(Vertx.vertx());
+        GitHubFetcher fetcher = fetcher("/path/to/file", "sha1");
 
         String[] tree = fetcher.files();
 
@@ -61,15 +53,7 @@ class GitHubFetcher_TreeTest {
     @Test
     public void shouldNotTreeEmptyBody() throws Exception {
         wiremock.stubFor(get(urlEqualTo("/repos/owner/myrepo/git/trees/sha1?recursive=1")).willReturn(aResponse().withStatus(200)));
-        GitHubFetcherConfiguration config = new GitHubFetcherConfiguration();
-        config.setOwner("owner");
-        config.setRepository("myrepo");
-        config.setFilepath("/path/to/file");
-        config.setGithubUrl("http://localhost:" + wiremock.getPort());
-        config.setBranchOrTag("sha1");
-        GitHubFetcher fetcher = new GitHubFetcher(config);
-        ReflectionTestUtils.setField(fetcher, "httpClientTimeout", 10_000);
-        fetcher.setVertx(Vertx.vertx());
+        GitHubFetcher fetcher = fetcher("/path/to/file", "sha1");
 
         String[] tree = fetcher.files();
 
@@ -81,15 +65,7 @@ class GitHubFetcher_TreeTest {
         wiremock.stubFor(
             get(urlEqualTo("/repos/owner/myrepo/git/trees/sha1?recursive=1")).willReturn(aResponse().withStatus(200).withBody(treeResponse))
         );
-        GitHubFetcherConfiguration config = new GitHubFetcherConfiguration();
-        config.setOwner("owner");
-        config.setRepository("myrepo");
-        config.setFilepath("/path/to/file");
-        config.setGithubUrl("http://localhost:" + wiremock.getPort());
-        config.setBranchOrTag("sha1");
-        GitHubFetcher fetcher = new GitHubFetcher(config);
-        ReflectionTestUtils.setField(fetcher, "httpClientTimeout", 10_000);
-        fetcher.setVertx(Vertx.vertx());
+        GitHubFetcher fetcher = fetcher("/path/to/file", "sha1");
 
         String[] tree = fetcher.files();
 
@@ -109,15 +85,7 @@ class GitHubFetcher_TreeTest {
         wiremock.stubFor(
             get(urlEqualTo("/repos/owner/myrepo/git/trees/sha1?recursive=1")).willReturn(aResponse().withStatus(200).withBody(treeResponse))
         );
-        GitHubFetcherConfiguration config = new GitHubFetcherConfiguration();
-        config.setOwner("owner");
-        config.setRepository("myrepo");
-        config.setFilepath(null);
-        config.setGithubUrl("http://localhost:" + wiremock.getPort());
-        config.setBranchOrTag("sha1");
-        GitHubFetcher fetcher = new GitHubFetcher(config);
-        ReflectionTestUtils.setField(fetcher, "httpClientTimeout", 10_000);
-        fetcher.setVertx(Vertx.vertx());
+        GitHubFetcher fetcher = fetcher(null, "sha1");
 
         String[] tree = fetcher.files();
 
@@ -141,19 +109,67 @@ class GitHubFetcher_TreeTest {
                 aResponse().withStatus(401).withBody("{\n" + "  \"message\": \"401 Unauthorized\"\n" + "}")
             )
         );
-        GitHubFetcherConfiguration config = new GitHubFetcherConfiguration();
-        config.setOwner("owner");
-        config.setRepository("myrepo");
-        config.setFilepath("/path/to/file");
-        config.setGithubUrl("http://localhost:" + wiremock.getPort());
-        config.setBranchOrTag("sha1");
-        GitHubFetcher fetcher = new GitHubFetcher(config);
-        fetcher.setVertx(Vertx.vertx());
+        GitHubFetcher fetcher = fetcher("/path/to/file", "sha1");
 
         assertThatThrownBy(fetcher::files)
             .isInstanceOf(FetcherException.class)
             .hasMessageContaining("Unable to fetch GitHub content")
             .satisfies(error -> assertThat(error.getMessage()).doesNotContain("401").doesNotContain("Unauthorized"));
+    }
+
+    @Test
+    public void shouldTreeWhenStoredFilepathAndBranchAreAlreadyEncoded() throws Exception {
+        wiremock.stubFor(
+            get(urlEqualTo("/repos/owner/myrepo/git/trees/feature/foo?recursive=1")).willReturn(
+                aResponse().withStatus(200).withBody(treeResponse)
+            )
+        );
+        GitHubFetcher fetcher = fetcher("%2Fpath%2Fto%2Ffile", "feature%2Ffoo");
+
+        String[] tree = fetcher.files();
+
+        assertThat(tree).contains("/path/to/file/doc.md", "/path/to/file/subpath/doc.md");
+        assertThat(tree).doesNotContain("/path/not/to/file/doc.md", "/CONTRIBUTING.md");
+    }
+
+    @Test
+    public void shouldKeepEncodedSpacesAroundTheFilepath() throws Exception {
+        wiremock.stubFor(
+            get(urlEqualTo("/repos/owner/myrepo/git/trees/sha1?recursive=1")).willReturn(
+                aResponse()
+                    .withStatus(200)
+                    .withBody(
+                        """
+                        {
+                            "tree": [
+                                { "path": " docs/leading.md", "type": "blob" },
+                                { "path": "docs/plain.md", "type": "blob" },
+                                { "path": "docs /trailing.md", "type": "blob" }
+                            ],
+                            "truncated": false
+                        }"""
+                    )
+            )
+        );
+
+        assertThat(fetcher("%20docs", "sha1").files()).containsExactly("/ docs/leading.md");
+        assertThat(fetcher("/%20docs", "sha1").files()).containsExactly("/ docs/leading.md");
+        assertThat(fetcher("%2F%20docs", "sha1").files()).containsExactly("/ docs/leading.md");
+        assertThat(fetcher("docs%20", "sha1").files()).containsExactly("/docs /trailing.md");
+        assertThat(fetcher(" /docs/ ", "sha1").files()).containsExactly("/docs/plain.md");
+    }
+
+    private GitHubFetcher fetcher(String filepath, String ref) {
+        GitHubFetcherConfiguration config = new GitHubFetcherConfiguration();
+        config.setOwner("owner");
+        config.setRepository("myrepo");
+        config.setFilepath(filepath);
+        config.setGithubUrl("http://localhost:" + wiremock.getPort());
+        config.setBranchOrTag(ref);
+        GitHubFetcher fetcher = new GitHubFetcher(config);
+        ReflectionTestUtils.setField(fetcher, "httpClientTimeout", 10_000);
+        fetcher.setVertx(Vertx.vertx());
+        return fetcher;
     }
 
     private final String treeResponse = """

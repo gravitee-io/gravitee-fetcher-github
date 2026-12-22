@@ -32,6 +32,7 @@ import java.io.ByteArrayInputStream;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URLDecoder;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -187,7 +188,8 @@ public class GitHubFetcher implements FilesFetcher {
             if (truncated != null && !truncated.asBoolean(false)) {
                 JsonNode rawTree = jsonNode.get("tree");
                 if (rawTree != null && rawTree.isArray()) {
-                    String filepath = normalizeFilepath(gitHubFetcherConfiguration.getFilepath());
+                    // Trimmed before decoding, as in fetch(). The second strip removes a leading slash stored as %2F.
+                    String filepath = decodeIfEncoded(normalizeFilepath(gitHubFetcherConfiguration.getFilepath())).replaceAll("^/+", "");
                     ArrayNode tree = (ArrayNode) rawTree;
                     Iterator<JsonNode> elements = tree.elements();
                     while (elements.hasNext()) {
@@ -296,12 +298,27 @@ public class GitHubFetcher implements FilesFetcher {
     /** A '/' in the value stays a path separator, as in a branch named release/1.0 or a file path. */
     private static String encodeSegments(String value) throws FetcherException {
         StringJoiner path = new StringJoiner("/");
-        for (String segment : value.trim().split("/")) {
+        for (String segment : decodeIfEncoded(value.trim()).split("/")) {
             if (!segment.isEmpty()) {
                 path.add(encodeSegment(segment));
             }
         }
         return path.toString();
+    }
+
+    /**
+     * A stored value may already be percent-encoded. One that is not valid percent-encoded UTF-8 is a plain name
+     * containing a '%', and is kept as it is.
+     */
+    private static String decodeIfEncoded(String value) {
+        try {
+            // URLDecoder reads '+' as a space, but in a path it is a plus sign.
+            String decoded = URLDecoder.decode(value.replace("+", "%2B"), StandardCharsets.UTF_8);
+            // URLDecoder does not reject bytes that are not UTF-8: it replaces them with this character.
+            return decoded.indexOf(0xFFFD) == -1 ? decoded : value;
+        } catch (IllegalArgumentException e) {
+            return value;
+        }
     }
 
     private static String encodeSegment(String segment) throws FetcherException {
